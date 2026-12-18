@@ -254,3 +254,59 @@ For v0.2.4, all 94 native CTest entries passed with ASan/UBSan under both GCC
 and Clang. The 72 Python tests and 20 synthetic browser scenarios passed.
 Both ESP32-S3 targets built successfully. The production image also passed
 the stack budget and offline RSA signing checks.
+
+## Idle work, memory and long-running operation (0.2.5)
+
+The baseline is v0.2.4 at `8e15f84`. Both ESP32-S3 builds used the same
+`sdkconfig`, patched ESP-IDF and isolated esptool pin described above.
+These are build measurements in bytes. Individual compiler frames exclude
+callees. All task stack allocations remain unchanged.
+
+| Measurement | 0.2.4 | 0.2.5 |
+|---|---:|---:|
+| Static internal RAM | 156,475 | 153,339 |
+| Control task entry frame | 1,488 | 512 |
+| AUTO storage step frame | 1,008 | 192 |
+| Fleet transport request frame | 7,312 | 6,288 |
+| Largest checked Tesla worker call chain | 34,560 | 33,264 |
+| Application content | 1,010,875 | 1,011,303 |
+| Padded unsigned application | 1,048,576 | 1,048,576 |
+
+Use `idf.py size`, the static stack check and the per-function `.su` files
+in the main component build directory to reproduce the measurements.
+
+The native `worker_steady_31d` scenario replays 31 synthetic days with
+540-second polling and an online vehicle. The worker published status 5,771
+times instead of 26,781,854. This counts updates of shared RAM. Both runs
+made 4,960 status calls, 4,960 location calls and 812 refresh attempts. The
+fake store received 2,700 budget writes and 1,625 token writes including
+initialization. These counts do not measure flash erases.
+
+After 48 simulated hours without usable UTC, the previous firmware needed
+another 1,770 seconds to complete its first poll. With the new scheduler,
+the same trace completed that poll within 200 ms of time readiness. The fake
+transport takes 20 ms per request. Real network latency varies. The other
+outage scenarios retained their recovery timing. A separate clock outage
+during a two-hour Retry-After verifies that resynchronization and a manual
+check still respect the server deadline. A missed poll due to local time
+loss breaks the streak of consecutive connection failures, preventing a
+station reset based on failures that preceded the outage.
+The fault test injects a failed
+AUTO clear, checks the retry and verifies that a successful clear ends
+repeated journal access for that latched fault.
+
+The profile test exercises the production HTTPS handlers during 1,000
+simulated TLS reads. It covers v1 migration, synchronous v2 verification,
+session replacement, login throttling, origin and CSRF checks and logout.
+The USB tests cover idle waits, scan buffer reuse and recovery after partial
+or oversized lines. The OTA tests exercise a request before the first wait,
+a long idle interval, a full 3 MiB slot, normal confirmation, interrupted
+transfers and rollback.
+The CRC test compares the record checksum against the earlier bitwise code.
+The Wi-Fi test drives the production station callbacks through disconnection,
+address loss and resynchronization, including a late time callback while offline.
+All 102 native CTest entries passed with ASan/UBSan under GCC and Clang.
+
+Synthetic interleaving does not reproduce physical radio traffic, SDK heap
+fragmentation, or hardware timing. Measuring energy, long-term reliability
+and flash endurance requires separate hardware observations.

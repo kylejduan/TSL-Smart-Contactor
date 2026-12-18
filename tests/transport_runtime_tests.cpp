@@ -23,7 +23,7 @@ bool tcpip_thread=false;
 }
 namespace app {
 std::atomic<bool> wifi_connected{true},utc_synced{true},provisioning{false},critical_fault{false},firmware_busy{false};
-Snapshot snapshot() {return state;}
+ControlSnapshot control_snapshot() {return state;}
 Ms now_ms() {return now;}
 }
 void vTaskDelay(TickType_t ticks) {now+=ticks;}

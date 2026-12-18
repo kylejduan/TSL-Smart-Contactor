@@ -28,6 +28,20 @@ GPIO, publishes a snapshot, then feeds its own three-second task watchdog. A
 scheduling gap above 250 ms is a sticky local fault. The 100 ms requirement is a
 normal-scheduling deadline; actual worst-case timing and watchdog behavior require
 physical validation, and flash/cache stalls are not proven by compilation.
+
+The control loop checks the saved permission under the control lock without
+copying diagnostics. The Fleet and AUTO storage workers use a smaller snapshot
+with the same lock and generation. Fleet publication runs on requests, schedule
+changes and configuration transitions, including the end of inhibition. The
+100 ms scheduling checks continue between publications. If a configuration
+is still inhibited when the worker publishes, the worker retries on the
+next tick until the matching generation is ready.
+
+The update worker blocks on a task notification between transfers. A pending
+boot bypasses this wait, and an accepted update sets the busy flag before it
+signals the worker. Active transfer and boot checks keep their 50 ms cadence.
+The USB reader waits for data when idle and checks timeouts on partial lines.
+
 USB diagnostics retain the first local fault source, maximum control-loop gap,
 allocation failure size, current/largest free internal heap, Wi-Fi station MAC and
 assigned IP, gateway, resolver, SNTP enablement and UTC synchronization/readiness.
@@ -228,8 +242,12 @@ not erase credentials. Do not downgrade expecting a newer schema to be understoo
 
 SNTP is configured before Wi-Fi starts, then started/restarted after DHCP supplies
 an IP address. This avoids carrying pre-connection DNS backoff into normal operation.
-SNTP must synchronize before outbound TLS or accepting position evidence. Leases, override,
-dwell and retries use 64-bit monotonic milliseconds. A UTC discontinuity over 30
+SNTP must synchronize before outbound TLS or accepting position evidence.
+When a poll is due but local Wi-Fi or time is unavailable, the scheduler
+keeps it due. An eligible poll can run on the next scheduling tick after
+readiness returns. Previously imposed retry deadlines remain in force.
+Leases, override, dwell and retries use 64-bit monotonic milliseconds.
+A UTC discontinuity over 30
 seconds clears AUTO in expiry mode and marks retained HOME stale in hold mode; it does not extend any deadline. The onboard RTC is not trusted
 or initialized. SNTP itself is unauthenticated; the local network/time source is
 part of this hobby controller's trust boundary.
@@ -367,15 +385,16 @@ essential. The first successful login to a v1 record atomically commits a v2
 profile without changing the user's password or Tesla token. USB password checks
 still perform PBKDF2 on the device. The HTTPS raw-password path is accepted only
 while a v1 record needs migration; a v2 profile rejects it before starting the
-costly device-side PBKDF2 computation. A single bounded password-verification task uses
-ESP-IDF asynchronous requests; a concurrent login is throttled. Completion returns
-to the HTTP server task, which exclusively owns session/cookie state. An existing
-administrator session can issue OFF during password verification. Password buffers
-are wiped after verification. Temporary login-request/task allocation failure
-returns 503 and releases the request; cleanup/dispatch or storage failure still
-inhibits output. The global allocation hook records diagnostics rather than
-classifying every failed TLS connection as a control fault. Essential startup,
-control/task, GPIO and storage failures remain critical. The pinned HTTPS server
+costly device-side PBKDF2 computation. The server verifies v2 material inline
+with a single bounded digest check. Only the v1 migration uses a separate task
+and an ESP-IDF asynchronous request. A concurrent login during migration is
+throttled, and an existing administrator session can still issue OFF. The HTTP
+server task exclusively owns session and cookie state. Password and verifier
+input buffers are wiped after verification. Temporary migration request or
+task allocation failure returns 503 and releases the request. Cleanup, dispatch
+or storage failure still inhibits output. The global allocation hook records
+diagnostics for failed allocations. Essential startup, control, task, GPIO and
+storage failures remain critical. The pinned HTTPS server
 has a maintained cleanup patch for a post-handshake allocation failure; bootstrap,
 CI and the target build check that it is applied. No TLS validation is relaxed.
 No state-changing GET, CORS, arbitrary GPIO, shell,

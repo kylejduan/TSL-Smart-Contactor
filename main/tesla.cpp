@@ -10,9 +10,9 @@ namespace {
 struct RuntimeIO : FleetIO {
     Ms now() const override {return now_ms();}
     int64_t utc() const override {return time(nullptr);}
-    bool ready() const override {return snapshot().utc_ok && wifi_connected;}
+    bool ready() const override {return control_snapshot().utc_ok && wifi_connected;}
     bool current(uint32_t generation) const override {
-        auto s=snapshot();return s.generation==generation && !s.inhibited && !s.config.disabled && !provisioning && !firmware_busy;
+        auto s=control_snapshot();return s.generation==generation && !s.inhibited && !s.config.disabled && !provisioning && !firmware_busy;
     }
     void request(Endpoint e,const Config& c,const char* access,const char* form,HttpResult& result) override {
         app::request(e,c,access,form,result);
@@ -26,10 +26,11 @@ void worker(void* context) {
     auto initial=client.initialize();
     if(initial==Error::Storage)fail("tesla_journal_load");
     Ms last_success=0,auth_retry_after=0;Vehicle vehicle=Vehicle::Unknown;Error error=initial;
-    uint32_t view_generation=snapshot().generation;
+    uint32_t view_generation=control_snapshot().generation;
+    bool publish=true;
     time_t calendar_day=-1;
     while(true) {
-        auto s=snapshot();
+        const auto s=control_snapshot();
         // Tesla restores billing-limit access at a new UTC billing month.
         // Only synchronized time can release that specific scheduler pause;
         // permission/revocation/storage pauses remain latched.
@@ -40,12 +41,15 @@ void worker(void* context) {
             if(day!=calendar_day) {
                 tm calendar{};
                 if(gmtime_r(&utc,&calendar)) {
+                    const bool paused=scheduler.paused();
                     scheduler.calendar_month((calendar.tm_year+1900)*12+calendar.tm_mon+1,now_ms());
+                    if(paused!=scheduler.paused())publish=true;
                     calendar_day=day;
                 }
             }
         }
         if(s.generation!=view_generation) {
+            publish=true;
             view_generation=s.generation;
             vehicle=Vehicle::Unknown;
             error=client.reauthorization_needed() ? Error::Reauthorize : Error::None;
@@ -53,11 +57,17 @@ void worker(void* context) {
             client.clear_diagnostics();
             recovery.clear_streak();
         }
-        if(check_requested.exchange(false))scheduler.check_now(now_ms());
+        if(check_requested.exchange(false) && scheduler.check_now(now_ms()))publish=true;
         if(!firmware_busy && !provisioning && !critical_fault && s.ready && !s.config.disabled) {
             bool poll=scheduler.due(now_ms());
-            bool refresh=client.refresh_due() && !scheduler.paused() && now_ms()>=auth_retry_after && io.ready();
-            if(poll || refresh) {
+            bool refresh=!poll && client.refresh_due() && !scheduler.paused() && now_ms()>=auth_retry_after && io.ready();
+            if(poll && !client.reauthorization_needed() && (!s.utc_ok || !wifi_connected)) {
+                // A missing local clock is not a failed Fleet request. Leave the
+                // due poll pending, without starting or extending an embargo.
+                recovery.clear_streak(); // Break consecutive connect failures as Error::Clock did.
+                if(error!=Error::Clock) {error=Error::Clock;publish=true;}
+            } else if(poll || refresh) {
+                publish=true;
                 network_busy=true;
                 if(provisioning || firmware_busy) {network_busy=false;continue;}
                 Observation o;o.generation=s.generation;o.request=++sequence;std::strcpy(o.vin,s.config.vin);
@@ -83,11 +93,13 @@ void worker(void* context) {
                 network_busy=false;
             }
         }
-        auto diagnostic=client.diagnostics();
-        diagnostic.network_recoveries=recovery.attempts();
-        diagnostic.last_network_recovery_uptime_s=recovery_uptime_s;
-        diagnostic.network_recovery_error=recovery_error;
-        network_status(s.generation,vehicle,error,last_success,scheduler.next(),client.counts(),scheduler.paused(),diagnostic);
+        if(publish) {
+            auto diagnostic=client.diagnostics();
+            diagnostic.network_recoveries=recovery.attempts();
+            diagnostic.last_network_recovery_uptime_s=recovery_uptime_s;
+            diagnostic.network_recovery_error=recovery_error;
+            publish=!network_status(s.generation,vehicle,error,last_success,scheduler.next(),client.counts(),scheduler.paused(),diagnostic);
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }

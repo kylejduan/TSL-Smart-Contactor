@@ -3,6 +3,20 @@
 #include <cstdlib>
 #include <ctime>
 using namespace tsl;
+TEST(crc32_matches_previous_record_format) {
+    REQUIRE(crc32("",0)==0);
+    REQUIRE(crc32("123456789",9)==0xcbf43926u);
+    // Compare with the bit-at-a-time implementation used by earlier builds.
+    std::string bytes(6720,'\0');
+    for(size_t i=0;i<bytes.size();++i)bytes[i]=char(i&255);
+    uint32_t old=~0u;
+    for(size_t i=0;i<bytes.size();++i) {
+        old^=uint8_t(bytes[i]);
+        for(unsigned bit=0;bit<8;++bit)old=(old>>1)^(0xedb88320u & (0u-(old&1)));
+        if(i<256 || i%127==0 || i+1==6712 || i+1==bytes.size())
+            REQUIRE(crc32(bytes.data(),i+1)==~old);
+    }
+}
 TEST(config_accepts_bounded_ten_minute_source_age) {
     for(int age:{600,601}) {
         Json j;auto c=config();

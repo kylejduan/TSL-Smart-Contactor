@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+void exercise_management(app::Profile&,app::Ms&);
 namespace {
 using namespace app;
 std::map<std::string,std::vector<uint8_t>> records;
@@ -16,6 +17,8 @@ bool nvs_held=false,config_held=false,fail_profile_read=false,fail_write=false;
 const void *usb_buffer=nullptr,*storage_buffer=nullptr;
 std::string input,output;
 size_t offset=0;
+Ms usb_now=0;
+bool stall=false;
 struct EndOfInput {};
 struct Restart {};
 
@@ -77,17 +80,22 @@ esp_err_t nvs_set_blob(nvs_handle_t,const char* key,const void* p,size_t n) {
     if(fail_write)return ESP_FAIL;
     auto* bytes=static_cast<const uint8_t*>(p);records[key]={bytes,bytes+n};return ESP_OK;
 }
-int usb_serial_jtag_read_bytes(void* p,size_t n,TickType_t) {
+int usb_serial_jtag_read_bytes(void* p,size_t n,TickType_t wait) {
+    if(offset==0 || offset==input.size())REQUIRE(wait==portMAX_DELAY);
     if(offset==input.size())throw EndOfInput{};
+    if(stall && offset==2) {
+        REQUIRE(wait==pdMS_TO_TICKS(100));
+        usb_now+=15100;stall=false;return 0;
+    }
     REQUIRE(n==1);*static_cast<char*>(p)=input[offset++];return 1;
 }
 int usb_serial_jtag_write_bytes(const void* p,size_t n,TickType_t) {
     output.append(static_cast<const char*>(p),n);return int(n);
 }
 void esp_restart() {throw Restart{};}
-void esp_fill_random(void* p,size_t n) {std::memset(p,1,n);}
+void esp_fill_random(void* p,size_t n) {static unsigned seq=0;std::memset(p,++seq,n);}
 void vTaskDelay(TickType_t) {}
-void vTaskDelete(TaskHandle_t) {throw std::runtime_error("USB driver failed");}
+void vTaskDelete(TaskHandle_t) {}
 UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t) {return 0;}
 esp_reset_reason_t esp_reset_reason() {return ESP_RST_POWERON;}
 namespace app {
@@ -97,8 +105,9 @@ std::atomic<const char*> fault_source{nullptr};
 std::atomic<uint32_t> failed_allocation_bytes{0},control_max_gap_ms{0},utc_last_sync_uptime_s{0},
     wifi_disconnect_reason{0},wifi_connect_error{0},wifi_connect_attempts{0};
 Snapshot snapshot() {return state;}
+ControlSnapshot control_snapshot() {return state;}
 void fail(const char* reason) {critical_fault=true;fault_source=reason;}
-Ms now_ms() {return 0;}
+Ms now_ms() {return usb_now;}
 uint32_t inhibit() {state.config.disabled=true;return ++state.generation;}
 bool inhibit_current(uint32_t expected,uint32_t& epoch) {
     if(expected!=state.generation)return false;
@@ -113,8 +122,9 @@ bool configure(const Config& cfg,uint32_t epoch,AutoState,int64_t) {
 }
 bool timed(uint32_t,uint32_t) {return false;}
 size_t ota_status_json(char*,size_t) {return 0;}
-void scan_unprovisioned_wifi(Profile& p,char* out,size_t) {
-    REQUIRE(usb_buffer==&p);check_wiped(&p);std::strcpy(out,"{}");
+void scan_unprovisioned_wifi(Profile& p,char* out,size_t capacity) {
+    REQUIRE(usb_buffer==&p && capacity==3072);check_wiped(&p);
+    std::memset(out,'x',capacity-1);out[capacity-1]=0;
 }
 }
 int main() {
@@ -124,6 +134,7 @@ int main() {
         Profile running;running.version=1;running.config=config();
         running.config.outage_policy=uint8_t(OutagePolicy::HoldLast);
         std::strcpy(running.ssid,"synthetic-first");
+        std::strcpy(running.origin,"https://controller.invalid");
         std::strcpy(running.private_key,"synthetic-key");
         std::memset(running.password_hash,'s',sizeof running.password_hash);
         seal(running);
@@ -133,9 +144,17 @@ int main() {
         state.decision.auto_state=AutoState::Away;
         command(R"({"op":"diagnostics"})","\"profile_integrity\":true");
         command(R"({"op":"hello"})","\"firmware\":\"0.2.99\"");
-        command(R"({"op":"wifi_scan"})","{}");
+        command(R"({"op":"wifi_scan"})","xxx");
+        REQUIRE(output==std::string(3071,'x')+"\n");
+        stall=true;
+        command(R"({"op":"hello"})","request_size_or_timeout");
+        command(std::string(kMaxJsonBytes+1,'x'),"request_size_or_timeout");
+        command(R"({"op":"hello"})","\"firmware\":\"0.2.99\"");
         REQUIRE(persist_auto_state(state)==Error::None);
-        REQUIRE(migrate_password(running) && running.version==2 && saved().version==2);
+        state.utc_ok=true;wifi_connected=true;
+        exercise_management(running,usb_now);
+        state.utc_ok=false;wifi_connected=false;
+        REQUIRE(running.version==2 && saved().version==2);
         fail_profile_read=true;
         REQUIRE(persist_auto_state(state)==Error::Storage);
         command(R"({"op":"off","password":"synthetic-password"})","authentication_required");

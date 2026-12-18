@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include <array>
 #include <cmath>
 #include <cstring>
 namespace tsl {
@@ -235,8 +236,23 @@ bool constant_equal(std::string_view a,std::string_view b) {
     return diff==0;
 }
 uint32_t crc32(const void* p,size_t n) {
+    // Same reflected CRC-32 as the persisted records. Two lookups per byte
+    // using a 64-byte read-only table, with no runtime initialization.
+    static constexpr auto table=[] {
+        std::array<uint32_t,16> t{};
+        for(uint32_t i=0;i<t.size();++i) {
+            uint32_t v=i;
+            for(unsigned bit=0;bit<4;++bit)v=(v>>1)^((v&1) ? 0xedb88320u : 0u);
+            t[i]=v;
+        }
+        return t;
+    }();
     auto b=static_cast<const uint8_t*>(p);uint32_t crc=~0u;
-    for(size_t i=0;i<n;++i) { crc^=b[i];for(int k=0;k<8;++k)crc=(crc>>1)^(0xedb88320u & (0u-(crc&1))); }
+    for(size_t i=0;i<n;++i) {
+        crc^=b[i];
+        crc=(crc>>4)^table[crc&15];
+        crc=(crc>>4)^table[crc&15];
+    }
     return ~crc;
 }
 bool BodyBuffer::append(const char* p,size_t n) {

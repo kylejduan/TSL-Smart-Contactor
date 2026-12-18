@@ -4,9 +4,9 @@
 #include "runtime_sdk_stubs.hpp"
 #include <cstring>
 
-struct esp_app_desc_t {char version[32];};
+struct esp_app_desc_t {char version[32];char idf_ver[32];};
 inline const esp_app_desc_t* esp_app_get_description() {
-    static const esp_app_desc_t desc{"0.2.99"};return &desc;
+    static const esp_app_desc_t desc{"0.2.99","synthetic-sdk"};return &desc;
 }
 
 inline constexpr int NVS_READWRITE=1,ESP_ERR_NVS_NOT_FOUND=2;

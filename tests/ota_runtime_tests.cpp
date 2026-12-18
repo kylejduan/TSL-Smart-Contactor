@@ -18,8 +18,10 @@ TaskFunction_t worker=nullptr;
 esp_partition_t a{0x30000,0x300000,16,"ota_0"},b{0x330000,0x300000,17,"ota_1"};
 const esp_partition_t* selected=&a;
 unsigned begins=0,writes=0,ends=0,aborts=0,restarts=0,confirms=0,rollbacks=0;
+unsigned signals=0,idle_waits=0;
 bool flash_open=false,started=false,finished=false,hook=false;
 std::array<uint8_t,4096> chunk{};
+size_t total=8192;
 char id[33]={};
 std::string update_state() {
     char out[512];CHECK(app::ota_status_json(out,sizeof out));tsl::Json j;CHECK(j.parse(out));
@@ -36,14 +38,14 @@ void advance() {
         return;
     }
     if(!started) {
-        CHECK(app::ota_begin(8192,state.generation));started=true;
-        if(scenario=="timeout")now=31000;
+        CHECK(app::ota_begin(total,state.generation));started=true;
+        if(scenario=="timeout")now+=31000;
     } else if(!finished) {
         auto s=update_state();
         if(s=="receiving") {
             char out[512];CHECK(app::ota_status_json(out,sizeof out));tsl::Json j;CHECK(j.parse(out));
             int64_t bytes;CHECK(j.integer(j.get(0,"received"),bytes));
-            if(bytes==8192) {CHECK(app::ota_finish(id));finished=true;}
+            if(size_t(bytes)==total) {CHECK(app::ota_finish(id));finished=true;}
             else CHECK(app::ota_chunk(id,size_t(bytes),chunk.data(),chunk.size()));
         }
     }
@@ -71,8 +73,21 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t* p,esp_ota_img_state
 esp_err_t esp_secure_boot_get_signature_blocks_for_running_app(bool hash,esp_image_sig_public_key_digests_t* keys) {
     CHECK(hash);keys->num_digests=1;return ESP_OK;
 }
-BaseType_t xTaskCreate(TaskFunction_t task,const char* name,uint32_t,void*,UBaseType_t,TaskHandle_t*) {
-    CHECK(std::strcmp(name,"firmware_update")==0);worker=task;return scenario=="boot_task_failure" ? pdFALSE : pdPASS;
+BaseType_t xTaskCreate(TaskFunction_t task,const char* name,uint32_t,void*,UBaseType_t,TaskHandle_t* handle) {
+    CHECK(std::strcmp(name,"firmware_update")==0 && handle);
+    if(scenario=="boot_task_failure")return pdFALSE;
+    worker=task;*handle=&state;return pdPASS;
+}
+BaseType_t xTaskNotifyGive(TaskHandle_t handle) {
+    CHECK(handle==&state && app::firmware_busy);++signals;return pdTRUE;
+}
+uint32_t ulTaskNotifyTake(BaseType_t clear,TickType_t ticks) {
+    CHECK(clear && ticks==portMAX_DELAY && !app::firmware_busy);
+    ++idle_waits;
+    if(scenario.rfind("boot_",0)==0 || started)throw Stop{};
+    // Let a whole day elapse in a single wait, then accept the first upload.
+    now+=86400000;until+=86400000;advance();
+    CHECK(signals==1);return 1;
 }
 void vTaskDelay(TickType_t ticks) {CHECK(ticks==50);advance();}
 void esp_fill_random(void* dst,size_t n) {std::memset(dst,0xa5,n);}
@@ -116,10 +131,18 @@ int main(int argc,char** argv) {
         if(scenario=="boot_missing_profile")state.ready=false;
         if(scenario.rfind("boot_",0)==0)until=31000;
         if(scenario=="timeout")until=35000;
+        if(scenario=="full_slot") {total=tsl::kFirmwareSlotBytes;until=180000;}
         app::ota_boot_initialize();
-        try {CHECK(app::start_ota());worker(nullptr);}catch(const Stop&){}catch(const Restart&){}
+        try {
+            CHECK(app::start_ota());
+            if(scenario=="early_begin")advance();
+            worker(nullptr);
+        }catch(const Stop&){}catch(const Restart&){}
         CHECK(!flash_open);
-        if(scenario=="success") {CHECK(begins==1 && writes==2 && ends==1 && restarts==1 && selected==&b);}
+        if(scenario=="success" || scenario=="early_begin" || scenario=="full_slot") {
+            CHECK(signals==1 && idle_waits==unsigned(scenario!="early_begin"));
+            CHECK(begins==1 && writes==total/chunk.size() && ends==1 && restarts==1 && selected==&b);
+        }
         else if(scenario=="boot_success") {CHECK(confirms==1 && rollbacks==0 && !app::firmware_busy);}
         else if(scenario.rfind("boot_",0)==0) {CHECK(rollbacks==1 && app::firmware_busy);}
         else {CHECK(selected==&a && restarts==0 && !app::firmware_busy && update_state()=="failed");}

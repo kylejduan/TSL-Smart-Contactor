@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime_sdk_stubs.hpp"
+uint32_t ulTaskNotifyTake(BaseType_t,TickType_t);
+BaseType_t xTaskNotifyGive(TaskHandle_t);
 inline constexpr int ESP_PARTITION_SUBTYPE_APP_OTA_0=16,ESP_PARTITION_SUBTYPE_APP_OTA_15=31;
 struct esp_partition_t {uint32_t address,size;int subtype;char label[17];};
 enum esp_ota_img_states_t {ESP_OTA_IMG_VALID,ESP_OTA_IMG_PENDING_VERIFY};

@@ -40,6 +40,10 @@ Snapshot snapshot() {
     portENTER_CRITICAL(&lock);auto copy=state;copy.generation=control_epoch.current();
     portEXIT_CRITICAL(&lock);return copy;
 }
+ControlSnapshot control_snapshot() {
+    portENTER_CRITICAL(&lock);ControlSnapshot copy=state;copy.generation=control_epoch.current();
+    portEXIT_CRITICAL(&lock);return copy;
+}
 static void inhibit_locked() {
     state.inhibited=true;forced_off=true;state.config.disabled=true;
     pending_config=false;pending_timed=false;
@@ -79,7 +83,7 @@ bool configure(const Config& c,uint32_t epoch,AutoState restored,int64_t source)
     }
     portEXIT_CRITICAL(&lock);return ok;
 }
-void auto_commit_ack(const Snapshot& committed) {
+void auto_commit_ack(const ControlSnapshot& committed) {
     portENTER_CRITICAL(&lock);
     if(!critical_fault && !provisioning && !state.inhibited &&
        control_epoch.matches(committed.generation) &&
@@ -100,7 +104,7 @@ bool submit(const Observation& o) {
     if(!obs_queue || xQueueSend(obs_queue,&o,0)!=pdTRUE) {fail("observation_queue");return false;}
     return true;
 }
-void network_status(uint32_t generation,Vehicle v,Error e,Ms last,Ms next,const BudgetRecord& b,bool paused,FleetDiagnostics diagnostic) {
+bool network_status(uint32_t generation,Vehicle v,Error e,Ms last,Ms next,const BudgetRecord& b,bool paused,const FleetDiagnostics& diagnostic) {
     portENTER_CRITICAL(&lock);
     // Request reservations are global accounting, even while the user has OFF
     // selected. Vehicle evidence and its diagnostics belong to one generation.
@@ -113,7 +117,10 @@ void network_status(uint32_t generation,Vehicle v,Error e,Ms last,Ms next,const 
         state.vehicle=v;state.error=e;state.last_poll=last;state.next_poll=next;
         state.polling_paused=paused;state.fleet=diagnostic;
     }
-    portEXIT_CRITICAL(&lock);
+    // A generation can be visible before the control task applies its profile.
+    // Retry an unpublished result on the next scheduling tick.
+    const bool applied=control_epoch.matches(generation) && state.ready && !state.inhibited;
+    portEXIT_CRITICAL(&lock);return applied;
 }
 static void allocation_failed(size_t size,uint32_t,const char*) {
     // A rejected TLS connection/login allocation is a recoverable request
@@ -123,7 +130,7 @@ static void allocation_failed(size_t size,uint32_t,const char*) {
 }
 static void setup(void*) {
     static Profile profile;
-    const auto startup_generation=snapshot().generation;
+    const auto startup_generation=control_snapshot().generation;
     if(!storage().initialize())fail("storage_init");
     auto r=load_profile(profile);
     if(r==ReadResult::Failed)fail("profile_load");
@@ -182,11 +189,12 @@ extern "C" void app_main() {
         bool off,apply,override;Config c;uint32_t epoch,seconds,te;AutoState restored;int64_t source;
         portENTER_CRITICAL(&lock);
         off=forced_off;forced_off=false;epoch=control_epoch.current();
-        apply=pending_config && config_epoch==epoch;c=new_config;pending_config=false;
+        apply=pending_config && config_epoch==epoch;pending_config=false;
         restored=pending_restored;
         source=pending_source;
         override=pending_timed;seconds=timed_seconds;te=timed_epoch;pending_timed=false;
         if(apply) {
+            c=new_config;
             state.config=c;state.ready=true;state.inhibited=false;
             // Publish the new generation's empty/restored decision atomically
             // with its configuration. A storage worker must never bind the
@@ -208,9 +216,12 @@ extern "C" void app_main() {
         Observation o;
         for(int i=0;obs_queue && i<8 && xQueueReceive(obs_queue,&o,0)==pdTRUE;++i)
             policy.observe(o,now,time(nullptr),evidence_time_ok);
-        const auto committed=snapshot();
-        bool commit_ready=effective_outage_policy(committed.config)!=OutagePolicy::HoldLast ||
-            (committed.auto_saved_generation==policy.generation() && committed.auto_saved==AutoState::Home);
+        // Inspect the durable permission together under the same lock as its
+        // acknowledgement. Keep the final inhibit and epoch checks at GPIO.
+        portENTER_CRITICAL(&lock);
+        const bool commit_ready=effective_outage_policy(state.config)!=OutagePolicy::HoldLast ||
+            (state.auto_saved_generation==policy.generation() && state.auto_saved==AutoState::Home);
+        portEXIT_CRITICAL(&lock);
         Decision d=policy.tick(now,commit_ready,firmware_busy);
         portENTER_CRITICAL(&lock);
         if(state.inhibited || !control_epoch.matches(policy.generation()) || critical_fault || provisioning || firmware_busy)d.commanded=false;

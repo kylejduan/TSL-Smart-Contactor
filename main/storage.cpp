@@ -52,9 +52,9 @@ Error load_auto_state(const Config& config,AutoState& state,int64_t& source,bool
     auto result=recover_auto_state(storage(),config,allow_restore,state,source);
     xSemaphoreGive(config_mutex);return result;
 }
-Error persist_auto_state(const Snapshot& requested) {
+Error persist_auto_state(const ControlSnapshot& requested) {
     if(!config_mutex || xSemaphoreTake(config_mutex,pdMS_TO_TICKS(5000))!=pdTRUE)return Error::Storage;
-    auto current=snapshot();Error result=Error::Unavailable;
+    auto current=control_snapshot();Error result=Error::Unavailable;
     // Serialize with profile/OFF/provision writers. Never commit a stale HOME
     // after a generation change; OFF is processed by control without this lock.
     if(!provisioning && current.ready && current.generation==requested.generation &&

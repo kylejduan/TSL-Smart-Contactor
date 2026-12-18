@@ -36,6 +36,7 @@ struct Simulation {
     bool send_home = false, send_sleep = false, overflow = false;
     bool inside_setup = false;
     bool block_commit=false,fail_commit=false,auto_task_failure=false,corrupt_record=false;
+    unsigned fault_clear_attempts=0;
     bool inspect_swap=false,swap_checked=false,inside_hook=false;
     esp_reset_reason_t reset=ESP_RST_POWERON;
     tsl::AutoRecord saved{};
@@ -203,7 +204,8 @@ bool NvsStore::write(const char* key, const void* input, std::size_t size) {
 Error load_auto_state(const Config& config,AutoState& state,int64_t& source,bool resume) {
     return recover_auto_state(storage(),config,resume,state,source);
 }
-Error persist_auto_state(const Snapshot& requested) {
+Error persist_auto_state(const ControlSnapshot& requested) {
+    if(critical_fault)++sim.fault_clear_attempts;
     const auto current=snapshot();
     if(current.generation!=requested.generation || provisioning)return Error::Unavailable;
     AutoJournal journal(storage());
@@ -266,6 +268,15 @@ int main(int argc, char** argv) {
         }
         if (scenario == "boot") sim.missing_profile = true;
         else if(scenario=="tesla_stack_reservation") {sim.fragmented_stack_test=true;cfg.disabled=true;}
+        else if(scenario=="held_saved_fault_clear") {
+            sim.advance=[](tsl::Ms now) {
+                if(now==1000) {app::fail("synthetic_fault");sim.fail_commit=true;}
+                if(now==1050) {
+                    CHECK(sim.fault_clear_attempts==1 && sim.saved.state==tsl::AutoState::Home);
+                    sim.fail_commit=false;
+                }
+            };
+        }
         else if(scenario.rfind("held_saved_",0)==0) {
             sim.advance=[](tsl::Ms) {app::wifi_connected=false;app::utc_synced=false;app::utc_continuity=false;};
         }
@@ -372,6 +383,10 @@ int main(int argc, char** argv) {
         else if (scenario == "watchdog_add_failure") expect_fault("watchdog_init");
         else if (scenario == "queue_overflow") expect_fault("observation_queue");
         else if(scenario=="held_saved_corrupt")expect_fault("auto_state_load");
+        else if(scenario=="held_saved_fault_clear") {
+            expect_fault("synthetic_fault");
+            CHECK(sim.saved.state==tsl::AutoState::Unknown && sim.fault_clear_attempts==2);
+        }
         else if(scenario=="held_commit_failure")expect_fault("auto_state_write");
         else if(scenario=="held_storage_task_failure")expect_fault("auto_storage_task");
         else if (scenario == "gpio_failure") expect_fault("gpio_command");

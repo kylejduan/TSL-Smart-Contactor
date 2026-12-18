@@ -9,6 +9,7 @@ inline constexpr esp_err_t ESP_OK = 0, ESP_FAIL = -1;
 using BaseType_t = int;
 using UBaseType_t = unsigned;
 using TickType_t = std::uint32_t;
+inline constexpr TickType_t portMAX_DELAY=UINT32_MAX;
 using TaskHandle_t = void*;
 using TaskFunction_t = void (*)(void*);
 UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t);

@@ -116,7 +116,7 @@ bool provision(const Json& j,Profile& next) {
     if(ok)provision_stage="complete";
     return ok;
 }
-void process(const char* input) {
+void process(char (&input)[kMaxJsonBytes+1]) {
     // The USB task serializes commands. Only one handler uses this profile
     // at a time. Keep both buffers off the stack during TLS and NVS calls.
     static Json j;
@@ -150,8 +150,9 @@ void process(const char* input) {
         send(b);return;
     }
     if(j.equal(op,"wifi_scan")) {
-        static char response[3072];
-        scan_unprovisioned_wifi(current,response,sizeof response);send(response);return;
+        // This handler is done parsing. Reuse the line until the caller wipes it.
+        static_assert(sizeof input>=3072);
+        scan_unprovisioned_wifi(current,input,3072);send(input);return;
     }
     if(j.equal(op,"provision")) {
         if(!provision(j,current)) {send("{\"ok\":false,\"error\":\"provision_failed_output_inhibited\"}");return;}
@@ -222,7 +223,9 @@ void usb_task(void*) {
     if(usb_serial_jtag_driver_install(&c)!=ESP_OK) {fail("usb_driver");vTaskDelete(nullptr);return;}
     static char line[kMaxJsonBytes+1];size_t length=0;bool discard=false;Ms started=0;
     while(true) {
-        char ch;int n=usb_serial_jtag_read_bytes(&ch,1,pdMS_TO_TICKS(100));
+        // Only a partial line needs the timeout check. An idle reader blocks
+        // until data arrives, including while discarding a rejected line.
+        char ch;int n=usb_serial_jtag_read_bytes(&ch,1,length ? pdMS_TO_TICKS(100) : portMAX_DELAY);
         if(length && now_ms()-started>15000) {mbedtls_platform_zeroize(line,sizeof line);length=0;discard=true;}
         if(n!=1)continue;
         if(ch=='\n') {

@@ -13,7 +13,7 @@ void request(Endpoint endpoint,const Config& cfg,const char* access,const char* 
     const Ms started=now_ms();
     r.transport={};
     r.request_may_have_been_sent=false;
-    if(!snapshot().utc_ok) {r.transport.phase="clock";r.error=Error::Clock;return;}
+    if(!control_snapshot().utc_ok) {r.transport.phase="clock";r.error=Error::Clock;return;}
     if(!wifi_connected) {r.transport.phase="wifi";r.error=Error::Wifi;return;}
     const char* host=endpoint==Endpoint::Refresh ? "fleet-auth.prd.vn.cloud.tesla.com" :
         (cfg.region ? "fleet-api.prd.eu.vn.cloud.tesla.com" : "fleet-api.prd.na.vn.cloud.tesla.com");
@@ -73,15 +73,19 @@ void request(Endpoint endpoint,const Config& cfg,const char* access,const char* 
     HttpDecoder decoder(r.body);
     if(r.error==Error::None && write(header,n,"write_headers") && (!post || write(form,std::strlen(form),"write_body"))) {
         r.transport.phase="read_response";
-        char data[1024];Ms progress=now_ms();
+        // TLS has consumed the complete request. Reuse the outbound buffer
+        // for the original bounded reads and wipe it on every exit.
+        constexpr size_t read_size=1024;
+        static_assert(read_size<=sizeof header);
+        Ms progress=now_ms();
         while(!decoder.done()) {
             if(now_ms()>=deadline || now_ms()-progress>=5000) {r.error=Error::Timeout;break;}
-            int got=esp_tls_conn_read(tls,data,sizeof data);
+            int got=esp_tls_conn_read(tls,header,read_size);
             r.transport.last_io=got;
             if(got>0) {
                 r.transport.bytes_read+=uint32_t(got);
                 progress=now_ms();
-                if(!decoder.feed(data,got)) {r.error=decoder.error();break;}
+                if(!decoder.feed(header,got)) {r.error=decoder.error();break;}
             } else if(got==0) {if(!decoder.eof())r.error=decoder.error();break;}
             else if(got==ESP_TLS_ERR_SSL_WANT_READ || got==ESP_TLS_ERR_SSL_WANT_WRITE)
                 vTaskDelay(pdMS_TO_TICKS(10));
@@ -90,7 +94,6 @@ void request(Endpoint endpoint,const Config& cfg,const char* access,const char* 
                 r.error=Error::Transport;break;
             }
         }
-        mbedtls_platform_zeroize(data,sizeof data);
     }
     r.status=decoder.status();
     r.received_utc_s=time(nullptr);

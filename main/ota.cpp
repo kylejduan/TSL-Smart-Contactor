@@ -18,6 +18,7 @@ std::atomic<bool> firmware_busy{false},setup_complete{false};
 namespace {
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 FirmwareUpdate transfer;
+TaskHandle_t update_task=nullptr;
 uint8_t buffer[kFirmwareChunkBytes]={};
 size_t queued_bytes=0;
 char upload_id[33]={};
@@ -75,7 +76,11 @@ void check_boot() {
 }
 void worker(void*) {
     while(true) {
+        // A pending boot starts with firmware_busy set. An accepted upload
+        // sets it before notifying, so a begin just before sleep is retained.
+        while(!firmware_busy)ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         check_boot();
+        if(!firmware_busy)continue; // Confirmation may have just released the gate.
         auto v=view();
         if(v.active()) {
             if(!current())failed("canceled_or_expired");
@@ -147,7 +152,8 @@ bool start_ota() {
         esp_secure_boot_get_signature_blocks_for_running_app(true,&keys)==ESP_OK && keys.num_digests==1;
     if(boot_pending && !available)fail("ota_boot_signature");
     if(!boot_pending && esp_ota_get_last_invalid_partition())boot_result="previous_update_failed";
-    const bool created=xTaskCreate(worker,"firmware_update",6144,nullptr,2,nullptr)==pdPASS;
+    const bool created=xTaskCreate(worker,"firmware_update",6144,nullptr,2,&update_task)==pdPASS;
+    if(!created)available=false;
     if(!created && boot_pending) {
         // With no update worker, its startup timeout cannot run. Roll back here
         // rather than letting a healthy control task feed a pending boot forever.
@@ -163,13 +169,17 @@ bool ota_begin(size_t bytes,uint32_t expected) {
        (effective_outage_policy(s.config)==OutagePolicy::HoldLast &&
         (s.auto_saved_generation!=s.generation || s.auto_saved!=s.decision.auto_state)))return false;
     uint8_t random[16];esp_fill_random(random,sizeof random);
+    char id[sizeof upload_id];
+    for(size_t i=0;i<sizeof random;++i)std::snprintf(id+2*i,3,"%02x",random[i]);
     portENTER_CRITICAL(&lock);
     bool ok=transfer.begin(bytes,expected,now_ms());
     if(ok) {
-        for(size_t i=0;i<sizeof random;++i)std::snprintf(upload_id+2*i,3,"%02x",random[i]);
+        std::memcpy(upload_id,id,sizeof id);
         firmware_busy=true;
     }
-    portEXIT_CRITICAL(&lock);return ok;
+    portEXIT_CRITICAL(&lock);
+    if(ok)xTaskNotifyGive(update_task);
+    return ok;
 }
 bool ota_chunk(const char* id,size_t offset,const uint8_t* data,size_t bytes) {
     auto s=snapshot();
@@ -194,14 +204,19 @@ size_t ota_status_json(char* out,size_t capacity) {
     char build[65]={};
     const auto* description=esp_app_get_description();
     for(size_t i=0;i<32;++i)std::snprintf(build+2*i,3,"%02x",description->app_elf_sha256[i]);
+    char id[sizeof upload_id];
     portENTER_CRITICAL(&lock);
+    const auto status=transfer;
+    const auto boot=boot_result;
+    const bool busy=firmware_busy;
+    std::memcpy(id,upload_id,sizeof id);
+    portEXIT_CRITICAL(&lock);
     const int n=std::snprintf(out,capacity,
         "{\"available\":%s,\"busy\":%s,\"state\":\"%s\",\"received\":%u,\"total\":%u,"
         "\"upload_id\":\"%s\",\"error\":\"%s\",\"boot_check\":\"%s\",\"slot\":\"%s\",\"version\":\"%s\",\"build_sha256\":\"%s\"}",
-        available?"true":"false",firmware_busy?"true":"false",update_state_name(transfer.state()),
-        unsigned(transfer.received()),unsigned(transfer.total()),transfer.active()?upload_id:"",
-        transfer.error(),boot_result,running?running->label:"unknown",description->version,build);
-    portEXIT_CRITICAL(&lock);
+        available?"true":"false",busy?"true":"false",update_state_name(status.state()),
+        unsigned(status.received()),unsigned(status.total()),status.active()?id:"",
+        status.error(),boot,running?running->label:"unknown",description->version,build);
     return n>0 && size_t(n)<capacity ? size_t(n) : 0;
 }
 }

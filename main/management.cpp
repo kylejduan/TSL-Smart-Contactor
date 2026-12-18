@@ -16,11 +16,10 @@ Profile* profile=nullptr;
 std::atomic<uint32_t> auth_mode{1};
 Session session;
 char csrf[65]={};
-// One bounded verification job; sessions are still owned only by the HTTP task.
+// Only legacy v1 migration requires a slow device-side PBKDF2 job.
 struct LoginJob {
     httpd_req_t* request=nullptr;
     char password[129]={};
-    char material[65]={};
     std::atomic<bool> verified{false};
     std::atomic<bool> storage_fault{false};
 };
@@ -133,32 +132,34 @@ esp_err_t login_info(httpd_req_t* r) {
                   static_cast<unsigned long>(auth_mode.load()),salt);
     return reply(r,result);
 }
+esp_err_t login_result(httpd_req_t* r,bool verified) {
+    if(!verified) {
+        session.failed_login(now_ms());
+        return reply(r,"{\"error\":\"login_failed\"}","401 Unauthorized");
+    }
+    char id[65]={},header[192]={};random_hex(id);random_hex(csrf);
+    session.establish(id,csrf,now_ms());
+    std::snprintf(header,sizeof header,"__Host-id=%s; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=900",id);
+    httpd_resp_set_hdr(r,"Set-Cookie",header);
+    const auto result=reply(r,"{\"ok\":true}");
+    if(result!=ESP_OK)session.clear();
+    mbedtls_platform_zeroize(id,sizeof id);mbedtls_platform_zeroize(header,sizeof header);
+    return result;
+}
 void finish_login(void*) {
     auto* r=login_job.request;
     if(login_job.storage_fault)reply(r,"{\"error\":\"login_unavailable\"}","503 Service Unavailable");
-    else if(!login_job.verified) {
-        session.failed_login(now_ms());reply(r,"{\"error\":\"login_failed\"}","401 Unauthorized");
-    } else {
-        char id[65]={},header[192]={};random_hex(id);random_hex(csrf);
-        session.establish(id,csrf,now_ms());
-        std::snprintf(header,sizeof header,"__Host-id=%s; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=900",id);
-        httpd_resp_set_hdr(r,"Set-Cookie",header);
-        if(reply(r,"{\"ok\":true}")!=ESP_OK)session.clear();
-        mbedtls_platform_zeroize(id,sizeof id);mbedtls_platform_zeroize(header,sizeof header);
-    }
+    else login_result(r,login_job.verified);
     if(httpd_req_async_handler_complete(r)!=ESP_OK)fail("login_complete");
     login_job.request=nullptr;login_busy=false;
 }
 void verify_login(void*) {
-    login_job.verified=login_job.material[0]
-        ? verify_derived(*profile,login_job.material)
-        : verify_password(*profile,login_job.password);
+    login_job.verified=verify_password(*profile,login_job.password);
     if(login_job.verified && profile->version==1) {
         if(migrate_password(*profile))auth_mode.store(2);
         else {login_job.storage_fault=true;login_job.verified=false;fail("password_migration_write");}
     }
     mbedtls_platform_zeroize(login_job.password,sizeof login_job.password);
-    mbedtls_platform_zeroize(login_job.material,sizeof login_job.material);
     // Publish the result in HTTPD context so no session or cookie state is raced.
     if(httpd_queue_work(login_job.request->handle,finish_login,nullptr)!=ESP_OK) {
         fail("login_result_queue");
@@ -171,31 +172,34 @@ esp_err_t login(httpd_req_t* r) {
     if(!same_origin(r))return reply(r,"{\"error\":\"origin\"}","403 Forbidden");
     if(login_busy || !session.login_allowed(now_ms()))return reply(r,"{\"error\":\"login_throttled\"}","429 Too Many Requests");
     char input[512]={};Json j;
-    bool ok=body(r,input,sizeof input) && j.parse(input);
-    if(ok) {
-        bool raw=j.string(j.get(0,"password"),login_job.password,sizeof login_job.password);
-        bool derived=j.string(j.get(0,"material"),login_job.material,sizeof login_job.material);
-        // The slow raw-password path exists only to migrate a v1 profile.
-        // Reject it before starting PBKDF2 once the browser verifier is active.
-        ok=(raw!=derived) &&
-            ((raw && auth_mode.load()==1) || (derived && auth_mode.load()==2));
+    const bool parsed=body(r,input,sizeof input) && j.parse(input);
+    const int raw=parsed ? j.get(0,"password") : -1;
+    const int derived=parsed ? j.get(0,"material") : -1;
+    if(auth_mode.load()==2) {
+        // The browser has already run PBKDF2. This bounded digest check needs
+        // neither an async request copy nor a transient password task.
+        char material[65]={};
+        const bool ok=raw<0 && j.string(derived,material,sizeof material) &&
+            verify_derived(*profile,material);
+        mbedtls_platform_zeroize(material,sizeof material);
+        mbedtls_platform_zeroize(input,sizeof input);
+        return login_result(r,ok);
     }
+    const bool ok=auth_mode.load()==1 && derived<0 &&
+        j.string(raw,login_job.password,sizeof login_job.password);
     mbedtls_platform_zeroize(input,sizeof input);
     if(!ok) {
         mbedtls_platform_zeroize(login_job.password,sizeof login_job.password);
-        mbedtls_platform_zeroize(login_job.material,sizeof login_job.material);
-        session.failed_login(now_ms());return reply(r,"{\"error\":\"login_failed\"}","401 Unauthorized");
+        return login_result(r,false);
     }
     if(httpd_req_async_handler_begin(r,&login_job.request)!=ESP_OK) {
         mbedtls_platform_zeroize(login_job.password,sizeof login_job.password);
-        mbedtls_platform_zeroize(login_job.material,sizeof login_job.material);
         return reply(r,"{\"error\":\"login_unavailable\"}","503 Service Unavailable");
     }
     login_busy=true;
     login_job.verified=false;login_job.storage_fault=false;
     if(xTaskCreate(verify_login,"password_check",6144,nullptr,2,nullptr)!=pdPASS) {
         mbedtls_platform_zeroize(login_job.password,sizeof login_job.password);
-        mbedtls_platform_zeroize(login_job.material,sizeof login_job.material);
         reply(login_job.request,"{\"error\":\"login_unavailable\"}","503 Service Unavailable");
         if(httpd_req_async_handler_complete(login_job.request)!=ESP_OK)fail("login_complete");
         login_job.request=nullptr;login_busy=false;
@@ -340,8 +344,9 @@ size_t status_json(char* out,size_t capacity) {
             (s.auto_saved_generation!=s.generation || s.auto_saved!=d.auto_state) ? "true":"false",
         basis,(unsigned long)s.generation,s.config.disabled?"DISABLED":(d.timed?"TIMED_ON":"AUTO"),s.config.commissioned?"true":"false",s.config.dry_run?"true":"false",
         d.auto_home?"true":"false",d.desired?"true":"false",d.commanded?"ON":"OFF",reason_name(d.reason),
-        d.lease_left/1000,d.override_left/1000,vehicle_name(s.vehicle),age,d.distance,s.last_poll/1000,remaining,
-        wifi_connected?"true":"false",rssi,now_ms()/1000,s.utc_ok?"true":"false",error_name(s.error),
+        static_cast<long long>(d.lease_left/1000),static_cast<long long>(d.override_left/1000),
+        vehicle_name(s.vehicle),age,d.distance,static_cast<long long>(s.last_poll/1000),static_cast<long long>(remaining),
+        wifi_connected?"true":"false",rssi,static_cast<long long>(now_ms()/1000),s.utc_ok?"true":"false",error_name(s.error),
         s.error==Error::Reauthorize || s.error==Error::Authentication || s.error==Error::Permission ?"true":"false",network_busy?"true":"false",
         s.fleet.endpoint,s.fleet.http_status,s.fleet.detail,s.fleet.gps_source_value,s.fleet.gps_source_text,
         s.fleet.transaction_id,s.fleet.response_date,static_cast<long long>(s.fleet.received_utc_s),
