@@ -9,12 +9,12 @@
 #include <string>
 #define CHECK(v) do {if(!(v))throw std::runtime_error(#v);}while(false)
 namespace {
-std::string scenario,wire;
+std::string scenario,wire,transmitted;
 tsl::Ms now=tsl::Ms(30)*86400000; // Exercise uptime beyond signed 32-bit milliseconds.
 app::Snapshot state;
 esp_tls_t connection;
 esp_tls_conn_state_t connect_state=ESP_TLS_INIT;
-unsigned allocations=0,destroys=0,writes=0;
+unsigned allocations=0,destroys=0,writes=0,reads=0;
 size_t received=0,written=0;
 int tls_error=0,mbedtls_error=0,verify_flags=0,system_error=0;
 bool header_done=false;
@@ -45,14 +45,22 @@ ssize_t esp_tls_conn_write(esp_tls_t*,const void* data,size_t size) {
     const auto view=std::string(static_cast<const char*>(data),size);
     if(scenario=="headers_timeout")return ESP_TLS_ERR_SSL_WANT_WRITE;
     if(scenario=="body_timeout" && header_done)return ESP_TLS_ERR_SSL_WANT_WRITE;
+    if(scenario=="partial_io") {
+        if(writes==1)return ESP_TLS_ERR_SSL_WANT_READ;
+        const auto n=std::min(size,size_t(5));
+        transmitted.append(view,0,n);written+=n;return ssize_t(n);
+    }
     CHECK(!size || (header_done ? view.find("synthetic")!=std::string::npos : view.find("POST /oauth2/v3/token")!=std::string::npos));
     header_done=true;written+=size;return ssize_t(size);
 }
 ssize_t esp_tls_conn_read(esp_tls_t*,void* data,size_t size) {
+    ++reads;
+    if(scenario=="partial_io" && reads==1)return ESP_TLS_ERR_SSL_WANT_WRITE;
+    if(scenario=="slow_progress")now+=1000;
     if(scenario=="read_timeout")return ESP_TLS_ERR_SSL_WANT_READ;
     if(scenario=="read_error") {errno=ECONNRESET;return -0x7200;}
     if(received==wire.size())return ESP_TLS_ERR_SSL_WANT_READ;
-    const auto n=std::min({size,wire.size()-received,size_t(7)});
+    const auto n=std::min({size,wire.size()-received,scenario=="slow_progress" ? size_t(1) : size_t(7)});
     std::memcpy(data,wire.data()+received,n);received+=n;return ssize_t(n);
 }
 esp_err_t esp_tls_get_conn_state(esp_tls_t*,esp_tls_conn_state_t* out) {*out=connect_state;return ESP_OK;}
@@ -83,6 +91,8 @@ int main(int argc,char** argv) {
             std::cout<<"PASS "<<scenario<<'\n';return 0;
         }
         wire=scenario=="partial_response" ? "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{" : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        if(scenario=="buffered_response")
+            wire="HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n\r\n"+std::string(16384,'x');
         tsl::HttpResult result;auto config=tsl::Config{};
         const auto started=now;
         app::request(tsl::Endpoint::Refresh,config,nullptr,"synthetic-form",result);
@@ -95,9 +105,19 @@ int main(int argc,char** argv) {
         } else {
             CHECK(allocations==1 && destroys==1 && d.elapsed_ms==now-started);
             CHECK(d.connect_state==connect_state);
-            if(scenario=="success") {
-                CHECK(result.error==tsl::Error::None && result.status==200 && result.body.view()=="{}");
+            if(scenario=="success" || scenario=="buffered_response" || scenario=="partial_io") {
+                CHECK(result.error==tsl::Error::None && result.status==200);
+                CHECK(result.body.view()==(scenario=="buffered_response" ? std::string(16384,'x') : "{}"));
                 CHECK(std::string(d.phase)=="complete" && d.connect_ms==40 && d.bytes_read==wire.size());
+                // Only the two retryable stalls consume simulated time after connection.
+                CHECK(d.elapsed_ms==d.connect_ms+(scenario=="partial_io" ? 20u : 0u));
+                if(scenario=="partial_io") {
+                    CHECK(transmitted.rfind("POST /oauth2/v3/token HTTP/1.1\r\n",0)==0);
+                    CHECK(transmitted.substr(transmitted.find("\r\n\r\n"))=="\r\n\r\nsynthetic-form");
+                }
+            } else if(scenario=="slow_progress") {
+                CHECK(result.error==tsl::Error::Timeout && std::string(d.phase)=="read_response");
+                CHECK(d.elapsed_ms>=20000 && d.elapsed_ms<21000 && d.bytes_read==20);
             } else if(scenario=="dns_timeout" || scenario=="tls_timeout") {
                 CHECK(result.error==tsl::Error::Timeout && std::string(d.phase)=="connect");
                 CHECK(d.elapsed_ms>=10000 && !result.request_may_have_been_sent && !writes);

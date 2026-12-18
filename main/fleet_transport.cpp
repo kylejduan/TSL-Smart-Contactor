@@ -61,11 +61,12 @@ void request(Endpoint endpoint,const Config& cfg,const char* access,const char* 
             int result=esp_tls_conn_write(tls,p+sent,length-sent);
             r.transport.last_io=result;
             if(result>0) {sent+=result;r.transport.bytes_written+=uint32_t(result);progress=now_ms();}
-            else if(result!=ESP_TLS_ERR_SSL_WANT_READ && result!=ESP_TLS_ERR_SSL_WANT_WRITE) {
+            else if(result==ESP_TLS_ERR_SSL_WANT_READ || result==ESP_TLS_ERR_SSL_WANT_WRITE)
+                vTaskDelay(pdMS_TO_TICKS(10));
+            else {
                 r.transport.system_error=errno;
                 r.error=Error::Transport;return false;
             }
-            vTaskDelay(pdMS_TO_TICKS(10));
         }
         return true;
     };
@@ -82,11 +83,12 @@ void request(Endpoint endpoint,const Config& cfg,const char* access,const char* 
                 progress=now_ms();
                 if(!decoder.feed(data,got)) {r.error=decoder.error();break;}
             } else if(got==0) {if(!decoder.eof())r.error=decoder.error();break;}
-            else if(got!=ESP_TLS_ERR_SSL_WANT_READ && got!=ESP_TLS_ERR_SSL_WANT_WRITE) {
+            else if(got==ESP_TLS_ERR_SSL_WANT_READ || got==ESP_TLS_ERR_SSL_WANT_WRITE)
+                vTaskDelay(pdMS_TO_TICKS(10));
+            else {
                 r.transport.system_error=errno;
                 r.error=Error::Transport;break;
             }
-            vTaskDelay(pdMS_TO_TICKS(10));
         }
         mbedtls_platform_zeroize(data,sizeof data);
     }

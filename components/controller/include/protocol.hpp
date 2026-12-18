@@ -35,7 +35,7 @@ public:
     std::string_view view() const { return {bytes_, size_}; }
     bool overflow() const { return overflow_; }
 private:
-    char bytes_[16384] = {};
+    char bytes_[kMaxJsonBytes] = {};
     size_t size_ = 0;
     bool overflow_ = false;
 };

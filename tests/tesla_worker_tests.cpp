@@ -18,7 +18,7 @@ app::Snapshot state;
 app::NvsStore store;
 std::map<std::string,std::vector<char>> records;
 TaskFunction_t worker=nullptr;
-unsigned requests=0,recoveries=0,submissions=0;
+unsigned requests=0,recoveries=0,submissions=0,calendar_conversions=0;
 }
 namespace app {
 std::atomic<bool> critical_fault{false},wifi_connected{true},utc_synced{true},utc_continuity{true},provisioning{false},network_busy{false},firmware_busy{false},check_requested{false};
@@ -37,6 +37,15 @@ void fail(const char*) {critical_fault=true;}
 bool submit(const Observation&) {++submissions;return true;}
 void request(Endpoint endpoint,const Config&,const char*,const char*,HttpResult& result) {
     CHECK(endpoint==Endpoint::Refresh && network_busy);++requests;now+=10;
+    if(scenario=="month_rollover") {
+        if(requests==1) {result.error=Error::Billing;result.status=402;}
+        else {
+            CHECK(now>=120000);
+            if(requests==2)CHECK(now<120200);
+            result.error=Error::Server;result.status=503;
+        }
+        return;
+    }
     result.error=scenario=="server" ? Error::Server : Error::Timeout;
     result.status=scenario=="server" ? 503 : 0;
     result.request_may_have_been_sent=scenario=="ambiguous" || scenario=="server";
@@ -58,7 +67,14 @@ void network_status(uint32_t,Vehicle vehicle,Error error,Ms last,Ms next,const B
 }
 }
 extern "C" time_t __wrap_time(time_t* out) {
-    const auto value=time_t(1800000000+now/1000);if(out)*out=value;return value;
+    // Cross a UTC month two minutes into the simulated billing pause.
+    const auto start=scenario=="month_rollover" ? 1767225600-120 : 1800000000;
+    const auto value=time_t(start+now/1000);if(out)*out=value;return value;
+}
+extern "C" tm* __real_gmtime_r(const time_t*,tm*);
+extern "C" tm* __wrap_gmtime_r(const time_t* input,tm* output) {
+    ++calendar_conversions;
+    return __real_gmtime_r(input,output);
 }
 uint32_t esp_random() {return 0;}
 UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t) {return 16384;}
@@ -81,6 +97,8 @@ int main(int argc,char** argv) {
         app::start_tesla(profile);CHECK(worker);
         try {worker(&profile);}catch(const Stop&) {}
         CHECK(requests==3 && !app::network_busy && !app::critical_fault && !submissions);
+        // Two calendar days at most, plus independent poll and accounting checks.
+        CHECK(calendar_conversions<=2+2*requests);
         CHECK(recoveries==(scenario=="unsent" ? 1u : 0u));
         CHECK(state.fleet.network_recoveries==recoveries);
         CHECK(state.decision.commanded && state.decision.auto_home); // Recovery has no GPIO/policy action.

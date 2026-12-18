@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string_view>
 namespace tsl {
+constexpr size_t kMaxJsonBytes = 16384;
 // Bounded, allocation-free JSON view. Rejects duplicate/unescaped ambiguous keys,
 // trailing data, invalid numbers, excessive depth/tokens and control characters.
 class Json {
@@ -20,7 +21,9 @@ public:
     bool boolean(int token, bool& value) const;
     bool is(int token, Type type) const;
 private:
-    struct Token { uint32_t start = 0, len = 0; uint16_t end = 0; Type type = Type::Null; };
+    // parse() checks the full input length before recording any offsets.
+    static_assert(kMaxJsonBytes <= UINT16_MAX);
+    struct Token { uint16_t start = 0, len = 0, end = 0; Type type = Type::Null; };
     std::array<Token, 512> tokens_{};
     std::string_view input_;
     size_t pos_ = 0, count_ = 0;

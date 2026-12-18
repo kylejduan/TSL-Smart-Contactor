@@ -71,6 +71,8 @@ SAME key. Never sign the relay diagnostic or a full-flash merged image.
 
 ```sh
 idf.py -B build-ota -D SDKCONFIG=build-ota/sdkconfig build
+idf.py -B build-ota size
+python tools/check_stack_budget.py --build build-ota
 python tools/firmware_sign.py sign --image build-ota/tsl_smart_contactor.bin \
   --key .tools/firmware-signing/signing-key.pem --out .tools/update-signed.bin
 python tools/firmware_sign.py verify --image .tools/update-signed.bin \

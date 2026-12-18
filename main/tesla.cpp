@@ -27,15 +27,23 @@ void worker(void* context) {
     if(initial==Error::Storage)fail("tesla_journal_load");
     Ms last_success=0,auth_retry_after=0;Vehicle vehicle=Vehicle::Unknown;Error error=initial;
     uint32_t view_generation=snapshot().generation;
+    time_t calendar_day=-1;
     while(true) {
         auto s=snapshot();
         // Tesla restores billing-limit access at a new UTC billing month.
         // Only synchronized time can release that specific scheduler pause;
         // permission/revocation/storage pauses remain latched.
-        if(io.ready()) {
-            time_t utc=io.utc();tm calendar{};
-            if(gmtime_r(&utc,&calendar))
-                scheduler.calendar_month((calendar.tm_year+1900)*12+calendar.tm_mon+1,now_ms());
+        // The month cannot change within a UTC day. Keep the 100 ms wakeup
+        // for rollover and manual requests, but skip repeated conversions.
+        if(s.utc_ok && wifi_connected) {
+            const time_t utc=io.utc(),day=utc/86400;
+            if(day!=calendar_day) {
+                tm calendar{};
+                if(gmtime_r(&utc,&calendar)) {
+                    scheduler.calendar_month((calendar.tm_year+1900)*12+calendar.tm_mon+1,now_ms());
+                    calendar_day=day;
+                }
+            }
         }
         if(s.generation!=view_generation) {
             view_generation=s.generation;

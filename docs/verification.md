@@ -209,7 +209,48 @@ Proven-unsent failures restore their own intent; they cannot clear uncertainty
 from an earlier potentially sent request. Do not bypass this bound, clear the
 journal or restore an old token chain to force recovery.
 
-All 89 native CTest entries pass with ASan/UBSan. These tests do not cut a live
-installation's network, exercise the physical radio, or establish the cause of a
+At `bb2a2c8`, all 89 native CTest entries passed with ASan/UBSan. These tests
+do not cut a live installation's network, exercise the radio, or establish the cause of a
 historical cloud outage. A wider provider incident requires matching service,
 dependency, timing and controller-side failure evidence before attribution.
+
+## Firmware memory and Fleet processing (0.2.4)
+
+The production ESP32-S3 build was compared with `bb2a2c8` using identical
+`sdkconfig` files, the patched ESP-IDF v5.5.2 and esptool 4.12.0. The isolated
+build environment used the repository's esptool pin in place of the newer
+`esptool~=4.14` entry in the downloaded SDK constraints. All other constraints
+were unchanged. Use `idf.py size` and `python tools/check_stack_budget.py --build build`
+to check the values for a particular build.
+
+| Build measurement in bytes | Baseline | Optimized |
+|---|---:|---:|
+| Static internal RAM (DIRAM) | 192,123 | 156,475 |
+| Largest checked Tesla worker call chain | 46,848 | 34,560 |
+| Image content | 1,059,883 | 1,010,875 |
+| Padded unsigned application | 1,114,112 | 1,048,576 |
+
+Five redundant 6,720-byte profiles and 2,048 bytes of USB parser metadata
+account for the static RAM reduction. The USB task and configuration writers
+have separate buffers. Writers hold the configuration mutex until their buffer
+has been wiped. The live profile stays separate. The refresh form, token result
+and error parser now have disjoint lifetimes. Task stack allocations are unchanged.
+The static call-chain check excludes SDK and other callees. Runtime heap and
+stack watermarks still require on-device observation.
+
+The native suite exercises the production USB and storage paths with simulated
+NVS and cryptography, including version reporting, credential migration, Wi-Fi
+recovery, replacement provisioning, arming and cleanup on failed reads and
+writes. Transport tests deliver an immediately available 16 KiB response seven
+bytes at a time, exercise partial writes and
+retryable stalls, and check the overall deadline during slow progress. Decoder
+tests split fixed, chunked and close-delimited bodies at every byte boundary
+and check that overflow preserves the same bounded prefix at every split.
+The billing rollover scenario checks that the worker resumes at the next UTC
+month while limiting idle calendar conversions to one per observed UTC day.
+Request accounting continues to check the calendar independently.
+
+For v0.2.4, all 94 native CTest entries passed with ASan/UBSan under both GCC
+and Clang. The 72 Python tests and 20 synthetic browser scenarios passed.
+Both ESP32-S3 targets built successfully. The production image also passed
+the stack budget and offline RSA signing checks.

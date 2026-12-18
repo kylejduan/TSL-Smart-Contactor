@@ -98,7 +98,7 @@ int Json::value(unsigned depth) {
 }
 bool Json::parse(std::string_view s) {
     input_ = s; pos_ = count_ = 0;
-    if (s.empty() || s.size() > 16384) return false;
+    if (s.empty() || s.size() > kMaxJsonBytes) return false;
     if (value(0) != 0) { count_ = 0; return false; }
     ws(); if (pos_ != s.size()) { count_ = 0; return false; }
     return true;

@@ -176,8 +176,13 @@ std::atomic<bool> firmware_busy{false},setup_complete{false};
 void ota_boot_initialize() {}
 bool start_ota() {return !sim.ota_failure;}
 NvsStore& storage() { static NvsStore store; return store; }
-bool NvsStore::initialize() { sim.startup.emplace_back("storage"); return !sim.storage_failure; }
+bool NvsStore::initialize() {
+    sim.startup.emplace_back("storage");
+    if(sim.storage_failure)return false;
+    handle_=1;mutex_=&mutex_data_;return true;
+}
 ReadResult NvsStore::read(const char* key, void* out, std::size_t size) {
+    CHECK(handle_ && mutex_==&mutex_data_);
     if(std::strcmp(key,"auto_state")) {
         const auto found=sim.other_blobs.find(key);
         if(found==sim.other_blobs.end())return ReadResult::Missing;

@@ -115,6 +115,20 @@ TEST(json_bounds_duplicates_and_hostile_input) {
     int64_t v=0;REQUIRE(j.integer(j.get(0,"big"),v));REQUIRE(v==9007199254740993LL);
     double d=1;REQUIRE(!j.number(j.get(0,"x"),d));REQUIRE(j.number(j.get(0,"zero"),d));REQUIRE(d==0);
 }
+TEST(json_offsets_cover_the_last_byte_and_token_at_the_input_limit) {
+    Json j;
+    const std::string text(16382,'x');
+    const auto quoted="\""+text+"\"";
+    REQUIRE(j.parse(quoted));REQUIRE(j.equal(0,text));
+    std::string array="["+std::string(16384-2-510*2-1,' ');
+    for(int i=0;i<510;++i)array+="0,";
+    array+="7]";
+    REQUIRE(j.parse(array));
+    int64_t value=0;REQUIRE(j.integer(j.at(0,510),value));REQUIRE(value==7);
+    REQUIRE(!j.parse(array+" "));REQUIRE(j.at(0,510)==-1);
+    array.replace(1,2,"0,");
+    REQUIRE(!j.parse(array));
+}
 TEST(unicode_and_escaped_secret_roundtrip) {
     Json j;REQUIRE(j.parse("{\"s\":\"caf\\u00e9\\n\\uD83D\\uDE00\"}"));char text[32]={};
     REQUIRE(j.string(j.get(0,"s"),text,sizeof text));REQUIRE(std::string(text)=="café\n😀");
@@ -286,6 +300,50 @@ TEST(http_malformed_truncation_overflow_and_smuggling_rejected) {
 TEST(http_fixed_and_close_delimited_responses) {
     for(auto wire:{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}","HTTP/1.0 200 OK\r\n\r\n{}"}) {
         BodyBuffer d_body;HttpDecoder d(d_body);REQUIRE(d.feed(wire,std::strlen(wire)));REQUIRE(d.eof());REQUIRE(d.body()=="{}");
+    }
+}
+TEST(http_body_blocks_preserve_framing_at_every_split) {
+    const std::string body("a\r\n\0b",5);
+    for(const auto& message:{
+            "Content-Length: 5\r\n\r\n"+body,
+            "Transfer-Encoding: chunked\r\n\r\n2\r\na\r\r\n3;ext=1\r\n"+body.substr(2)+"\r\n0\r\nX-End: yes\r\n\r\n",
+            "\r\n"+body}) {
+        const auto wire="HTTP/1.1 200 OK\r\n"+message;
+        for(size_t split=0;split<=wire.size();++split) {
+            BodyBuffer buffer;HttpDecoder decoder(buffer);
+            REQUIRE(decoder.feed(wire.data(),split));
+            REQUIRE(decoder.feed(wire.data()+split,wire.size()-split));
+            REQUIRE(decoder.eof());REQUIRE(decoder.body()==body);
+        }
+    }
+}
+TEST(http_body_blocks_enforce_total_limit_and_reject_trailing_bytes) {
+    const std::string prefix="HTTP/1.1 200 OK\r\n";
+    const std::string chunked=prefix+"Transfer-Encoding: chunked\r\n\r\n";
+    const std::string first(8192,'a'),second(8192,'b');
+    const auto body=first+second;
+    const auto full=chunked+"2000\r\n"+first+"\r\n2000\r\n"+second+"\r\n";
+    {
+        const auto wire=full+"0\r\n\r\n";
+        BodyBuffer buffer;HttpDecoder decoder(buffer);
+        REQUIRE(decoder.feed(wire.data(),wire.size()));
+        REQUIRE(decoder.done() && decoder.body()==body && !buffer.overflow());
+    }
+    for(const auto& wire:{prefix+"\r\n"+body+"x",full+"1\r\nx\r\n0\r\n\r\n",
+                          chunked+"2000\r\n"+first+"\r\n2001\r\n"+second+"x\r\n0\r\n\r\n"}) {
+        for(size_t split=0;split<=wire.size();++split) {
+            BodyBuffer buffer;HttpDecoder decoder(buffer);
+            if(decoder.feed(wire.data(),split))
+                REQUIRE(!decoder.feed(wire.data()+split,wire.size()-split));
+            REQUIRE(decoder.error()==Error::TooLarge && buffer.overflow());
+            REQUIRE(!decoder.done() && decoder.body()==body);
+        }
+    }
+    for(const auto& wire:{prefix+"Content-Length: 2\r\n\r\n{}x",
+                          chunked+"2\r\n{}x\n0\r\n\r\n",chunked+"2\r\n{}\r\n0\r\n\r\nx"}) {
+        BodyBuffer buffer;HttpDecoder decoder(buffer);
+        REQUIRE(!decoder.feed(wire.data(),wire.size()));
+        REQUIRE(decoder.error()==Error::Malformed);
     }
 }
 TEST(bearer_header_injection_rejected) {

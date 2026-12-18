@@ -361,6 +361,25 @@ TEST(client_revocation_persists_and_prevents_retry) {
     REQUIRE(f.client.reauthorization_needed());
     REQUIRE(f.client.poll(config(),1,o)==Error::Reauthorize);REQUIRE(f.io.requests.size()==1);
 }
+TEST(refresh_reuses_form_space_without_publishing_rejected_tokens) {
+    for(const auto& reply:{Reply{Endpoint::Refresh,400,R"({"error":"invalid_grant"})"},
+                           Reply{Endpoint::Refresh,401,"not JSON"},
+                           Reply{Endpoint::Refresh,200,R"({"error":"login_required"})"},
+                           Reply{Endpoint::Refresh,200,token.substr(0,token.size()-1)+R"(,"scope":"openid"})"}}) {
+        Fixture f;f.io.replies={reply};
+        REQUIRE(f.client.refresh(config())==Error::Reauthorize);
+        REQUIRE(f.client.refresh_at()==0);
+        TokenJournal journal(f.store);
+        REQUIRE(journal.load()==Error::Reauthorize);
+        REQUIRE(std::string(journal.current())=="synthetic-original");
+    }
+    Fixture f;
+    f.io.replies={{Endpoint::Refresh,400,"{}"},{Endpoint::Refresh,200,token}};
+    REQUIRE(f.client.refresh(config())==Error::Malformed);
+    REQUIRE(!f.client.reauthorization_needed() && f.client.refresh_at()==0);
+    REQUIRE(f.client.refresh(config())==Error::None);
+    REQUIRE(f.io.forms.size()==2 && f.io.forms[0]==f.io.forms[1]);
+}
 TEST(missing_refresh_token_is_visible_without_a_fleet_request) {
     StoreFake store;IO io;FleetClient client(store,io,"synthetic-client");
     REQUIRE(client.initialize()==Error::Reauthorize);

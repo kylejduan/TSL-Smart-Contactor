@@ -18,9 +18,8 @@ void scan_done(void*,esp_event_base_t,int32_t,void* event) {
 }
 // Only the serialized USB handler calls this, before a profile exists. No worker
 // can start Wi-Fi until provisioning commits a profile and reboots the device.
-void scan_unprovisioned_wifi(char* output,size_t capacity) {
+void scan_unprovisioned_wifi(Profile& profile,char* output,size_t capacity) {
     std::snprintf(output,capacity,"{\"ok\":false,\"error\":\"scan_unavailable\"}");
-    static Profile profile;
     auto stored=load_profile(profile);
     mbedtls_platform_zeroize(&profile,sizeof profile);
     auto s=snapshot();

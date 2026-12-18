@@ -59,7 +59,7 @@ bool HttpDecoder::line() {
             else if(c>='A' && c<='F')v=c-'A'+10;
             else return fail();
             remaining_=remaining_*16+v;
-            if(remaining_>16384)return fail(Error::TooLarge);
+            if(remaining_>kMaxJsonBytes)return fail(Error::TooLarge);
         }
         state_=remaining_ ? State::ChunkData : State::Trailers;return true;
     }
@@ -88,7 +88,7 @@ bool HttpDecoder::line() {
         for(char c:v) {
             if(c<'0' || c>'9')return fail();
             remaining_=remaining_*10+c-'0';
-            if(remaining_>16384)return fail(Error::TooLarge);
+            if(remaining_>kMaxJsonBytes)return fail(Error::TooLarge);
         }
     } else if(name=="transfer-encoding") {
         if(chunked_ || v!="chunked")return fail();
@@ -116,14 +116,26 @@ bool HttpDecoder::line() {
 }
 bool HttpDecoder::feed(const char* data,size_t size) {
     if(error_!=Error::None)return false;
-    for(size_t i=0;i<size;++i) {
-        char c=data[i];
+    for(size_t i=0;i<size;) {
         if(state_==State::Done)return fail(); // no pipelining or hidden trailing data
         if(state_==State::Fixed || state_==State::Close || state_==State::ChunkData) {
-            if(!body_.append(&c,1))return fail(Error::TooLarge);
-            if(state_!=State::Close && --remaining_==0)
-                state_=state_==State::Fixed ? State::Done : State::ChunkCr;
-        } else if(state_==State::ChunkCr) {
+            // Copy only payload. A chunk delimiter or trailing byte in this
+            // same read still goes through the framing checks below.
+            size_t n=state_==State::Close ? size-i : std::min(remaining_,size-i);
+            // Preserve the same bounded prefix on overflow for any read split.
+            // Once full, append rejects the first excess byte and latches overflow.
+            const size_t room=kMaxJsonBytes-body_.view().size();
+            if(room)n=std::min(n,room);
+            if(!body_.append(data+i,n))return fail(Error::TooLarge);
+            i+=n;
+            if(state_!=State::Close) {
+                remaining_-=n;
+                if(!remaining_)state_=state_==State::Fixed ? State::Done : State::ChunkCr;
+            }
+            continue;
+        }
+        const char c=data[i++];
+        if(state_==State::ChunkCr) {
             if(c!='\r')return fail();
             state_=State::ChunkLf;
         } else if(state_==State::ChunkLf) {

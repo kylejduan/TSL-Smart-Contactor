@@ -57,21 +57,25 @@ Error FleetClient::account(Endpoint endpoint,const Config& cfg) {
     if(e!=Error::None)return e;
     e=journal_.begin(io_.utc());
     if(e!=Error::None)return e;
-    // Encode directly into the form; separate encoded copies would add 6.5 KiB
-    // to the Tesla worker stack. Field limits match the former 384/6144 bytes.
-    static constexpr char kClient[]="grant_type=refresh_token&client_id=",kToken[]="&refresh_token=";
-    char form[6656]={};size_t n=sizeof kClient-1;
-    std::memcpy(form,kClient,n);
-    size_t id=url_encode(id_,form+n,385);n+=id;
-    if(id)std::memcpy(form+n,kToken,sizeof kToken),n+=sizeof kToken-1;
-    if(!id || !url_encode(journal_.current(),form+n,std::min<size_t>(6145,sizeof form-n))) {
-        auto restored=journal_.cancel_unsent();
+    HttpResult result;
+    // Keep the encoded form, decoded tokens and error parser in disjoint
+    // scopes so the compiler can reuse their stack space after each wipe.
+    {
+        static constexpr char kClient[]="grant_type=refresh_token&client_id=",kToken[]="&refresh_token=";
+        char form[6656]={};size_t n=sizeof kClient-1;
+        std::memcpy(form,kClient,n);
+        size_t id=url_encode(id_,form+n,385);n+=id;
+        if(id)std::memcpy(form+n,kToken,sizeof kToken),n+=sizeof kToken-1;
+        if(!id || !url_encode(journal_.current(),form+n,std::min<size_t>(6145,sizeof form-n))) {
+            wipe(form,sizeof form);
+            auto restored=journal_.cancel_unsent();
+            return restored==Error::None ? Error::Malformed : restored;
+        }
+        request(Endpoint::Refresh,cfg,nullptr,form,result);
         wipe(form,sizeof form);
-        return restored==Error::None ? Error::Malformed : restored;
     }
-    HttpResult result;request(Endpoint::Refresh,cfg,nullptr,form,result);
     diagnose("refresh",result);
-    retry_=std::max(retry_,result.retry_s);wipe(form,sizeof form);
+    retry_=std::max(retry_,result.retry_s);
     if(!result.request_may_have_been_sent) {
         // DNS/TLS/connect failures cannot rotate a token when no HTTP write was
         // attempted. Preserve any uncertainty that predates this failed attempt.
@@ -79,26 +83,28 @@ Error FleetClient::account(Endpoint endpoint,const Config& cfg) {
         if(e==Error::None)e=result.error==Error::None ? Error::Malformed : result.error;
         wipe(&result,sizeof result);return e;
     }
-    e=result.error;Tokens tokens;
+    e=result.error;
     if(e==Error::None) {
+        Tokens tokens;
         e=parse_tokens(result.body.view(),tokens);
         if(e!=Error::None)diagnostic_.detail="token_response_rejected";
-    }
-    else if(result.status==400 || result.status==401) {
+        else {
+            e=journal_.finish(tokens.refresh);
+            if(e==Error::None) {
+                std::strcpy(access_,tokens.access);
+                auto margin=std::min<uint32_t>(300u,tokens.expires_s/10);
+                access_until_=io_.now()+Ms(tokens.expires_s-margin)*1000;
+            }
+        }
+        wipe(&tokens,sizeof tokens);
+    } else if(result.status==400 || result.status==401) {
         Json j;
         if(j.parse(result.body.view()) && (j.equal(j.get(0,"error"),"login_required") ||
            j.equal(j.get(0,"error"),"invalid_grant")))e=Error::Reauthorize;
         else if(result.status==401)e=Error::Reauthorize;
     }
-    if(e==Error::None) {
-        e=journal_.finish(tokens.refresh);
-        if(e==Error::None) {
-            std::strcpy(access_,tokens.access);
-            auto margin=std::min<uint32_t>(300u,tokens.expires_s/10);
-            access_until_=io_.now()+Ms(tokens.expires_s-margin)*1000;
-        }
-    } else if(e==Error::Reauthorize || e==Error::Permission)e=journal_.revoke();
-    journal_.release();wipe(&tokens,sizeof tokens);wipe(&result,sizeof result);
+    if(e==Error::Reauthorize || e==Error::Permission)e=journal_.revoke();
+    journal_.release();wipe(&result,sizeof result);
     return e;
 }
 // One request and its response frame. HTTP 401 returns Authentication so get()

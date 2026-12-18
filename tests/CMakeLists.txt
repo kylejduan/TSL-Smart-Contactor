@@ -22,7 +22,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_include_directories(transport_runtime_tests PRIVATE . ../main "${CMAKE_CURRENT_BINARY_DIR}/transport-sdk" "${CMAKE_CURRENT_BINARY_DIR}/runtime-sdk")
     target_link_libraries(transport_runtime_tests PRIVATE controller)
     target_compile_options(transport_runtime_tests PRIVATE -Wall -Wextra -Werror -Wpedantic)
-    foreach(scenario success clock wifi allocation_failure dns_timeout tls_timeout connect_error certificate_failure
+    foreach(scenario success buffered_response partial_io slow_progress
+            clock wifi allocation_failure dns_timeout tls_timeout connect_error certificate_failure
             headers_timeout body_timeout read_timeout partial_response read_error
             recovery_success recovery_queue_failure recovery_disconnect_failure recovery_provisioning recovery_ota recovery_fault recovery_disconnected)
         add_test(NAME transport_${scenario} COMMAND transport_runtime_tests ${scenario})
@@ -34,8 +35,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_include_directories(tesla_worker_tests PRIVATE . ../main "${CMAKE_CURRENT_BINARY_DIR}/runtime-sdk")
     target_link_libraries(tesla_worker_tests PRIVATE controller)
     target_compile_options(tesla_worker_tests PRIVATE -Wall -Wextra -Werror -Wpedantic)
-    target_link_options(tesla_worker_tests PRIVATE -Wl,--wrap=time)
-    foreach(scenario unsent ambiguous certificate server off ota)
+    target_link_options(tesla_worker_tests PRIVATE -Wl,--wrap=time -Wl,--wrap=gmtime_r)
+    foreach(scenario unsent ambiguous certificate server off ota month_rollover)
         add_test(NAME worker_${scenario} COMMAND tesla_worker_tests ${scenario})
     endforeach()
     add_executable(outage_worker_tests outage_worker_tests.cpp ../main/tesla.cpp)
@@ -71,6 +72,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime-sdk/${header}"
             CONTENT "#include \"runtime_sdk_stubs.hpp\"\n")
     endforeach()
+    foreach(header nvs_flash.h esp_app_desc.h mbedtls/pkcs5.h mbedtls/md.h mbedtls/x509_crt.h mbedtls/pk.h
+            mbedtls/platform_util.h mbedtls/sha256.h driver/usb_serial_jtag.h esp_netif.h esp_sntp.h esp_mac.h)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/profile-sdk/${header}"
+            CONTENT "#include \"profile_sdk_stubs.hpp\"\n")
+    endforeach()
+    add_executable(profile_runtime_tests profile_runtime_tests.cpp ../main/storage.cpp ../main/usb.cpp)
+    target_include_directories(profile_runtime_tests PRIVATE . ../main "${CMAKE_CURRENT_BINARY_DIR}/profile-sdk" "${CMAKE_CURRENT_BINARY_DIR}/runtime-sdk")
+    target_compile_features(profile_runtime_tests PRIVATE cxx_std_20)
+    target_compile_options(profile_runtime_tests PRIVATE -Wall -Wextra -Werror -Wpedantic)
+    target_link_libraries(profile_runtime_tests PRIVATE controller)
+    add_test(NAME profile_runtime_tests COMMAND profile_runtime_tests)
     add_executable(firmware_runtime_tests runtime_tests.cpp ../main/app.cpp ../main/auto_state.cpp)
     target_include_directories(firmware_runtime_tests PRIVATE . ../main "${CMAKE_CURRENT_BINARY_DIR}/runtime-sdk")
     target_link_libraries(firmware_runtime_tests PRIVATE controller)

@@ -12,6 +12,10 @@
 namespace app {
 static StaticSemaphore_t config_mutex_data;
 static SemaphoreHandle_t config_mutex=nullptr;
+// Only the owner of config_mutex may use this scratch profile. Each operation
+// reloads it from NVS and wipes it before releasing the mutex. Never alias the
+// running profile or the USB task's incoming provisioning data.
+static Profile locked_profile;
 NvsStore& storage() { static NvsStore instance;return instance; }
 bool NvsStore::initialize() {
     mutex_=xSemaphoreCreateMutexStatic(&mutex_data_);
@@ -58,7 +62,7 @@ Error persist_auto_state(const Snapshot& requested) {
         AutoJournal journal(storage());
         if(critical_fault || current.inhibited || current.config.disabled)result=journal.clear();
         else {
-            static Profile profile;
+            auto& profile=locked_profile;
             bool matches=load_profile(profile)==ReadResult::Ok &&
                 auto_config_crc(profile.config)==auto_config_crc(requested.config);
             result=matches ? journal.save(profile.config,requested.decision.auto_state,
@@ -100,7 +104,7 @@ bool update_wifi(const char* ssid,const char* password,uint32_t epoch) {
     if(!config_mutex || xSemaphoreTake(config_mutex,pdMS_TO_TICKS(5000))!=pdTRUE) {
         fail("wifi_update_lock");return false;
     }
-    static Profile p;
+    auto& p=locked_profile;
     auto s=snapshot();
     bool ok=s.generation==epoch && s.config.disabled &&
         load_profile(p)==ReadResult::Ok && p.config.disabled;
@@ -161,7 +165,7 @@ bool verify_derived(const Profile& p,const char* hex) {
 bool migrate_password(Profile& running) {
     if(running.version!=1 || !config_mutex ||
        xSemaphoreTake(config_mutex,pdMS_TO_TICKS(5000))!=pdTRUE)return false;
-    static Profile next;
+    auto& next=locked_profile;
     bool ok=load_profile(next)==ReadResult::Ok && next.version==1 &&
         constant_equal({reinterpret_cast<const char*>(next.salt),16},
                        {reinterpret_cast<const char*>(running.salt),16}) &&
@@ -202,7 +206,7 @@ bool valid_profile(const Profile& p) {
 bool change_config(Change change,uint32_t epoch,const Config* settings) {
     if(!config_mutex || xSemaphoreTake(config_mutex,pdMS_TO_TICKS(5000))!=pdTRUE)return false;
     if(snapshot().generation!=epoch) {xSemaphoreGive(config_mutex);return false;}
-    Profile p;
+    auto& p=locked_profile;
     bool ok=load_profile(p)==ReadResult::Ok;
     if(ok) {
         switch(change) {
